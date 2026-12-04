@@ -11,7 +11,7 @@
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
-export const VERSION = "1.0.0";
+export const VERSION = "2.0.0";
 export const VAULT_MAGIC = 0x57445631; // "WDV1"
 
 function bytesToHex(bytes) {
@@ -27,6 +27,10 @@ function hexToBytes(hex) {
 }
 
 function concatBytes(...chunks) {
+  return concatByteList(chunks);
+}
+
+function concatByteList(chunks) {
   let total = 0;
   for (const c of chunks) total += c.length;
   const out = new Uint8Array(total);
@@ -142,7 +146,7 @@ export function buildZipArchive(filesMap) {
     offset += lfh.length + dataBytes.length;
   }
 
-  const centralBlob = concatBytes(...centralParts);
+  const centralBlob = concatByteList(centralParts);
   const eocd = new Uint8Array(22);
   const ev = new DataView(eocd.buffer);
   ev.setUint32(0, 0x06054b50, true);
@@ -154,7 +158,8 @@ export function buildZipArchive(filesMap) {
   ev.setUint32(16, offset, true);
   ev.setUint16(20, 0, true);
 
-  return concatBytes(...localParts, centralBlob, eocd);
+  localParts.push(centralBlob, eocd);
+  return concatByteList(localParts);
 }
 
 /**
@@ -348,17 +353,22 @@ function encodeSignedLeb128(value) {
   return out;
 }
 
+// Strict unsigned LEB128 (u32) reader: refuses truncated input and encodings longer than 5 bytes.
 function readUnsignedLeb128(bytes, start) {
   let result = 0;
   let shift = 0;
   let pos = start;
-  while (pos < bytes.length) {
+  for (let i = 0; i < 5; i++) {
+    if (pos >= bytes.length) throw new Error("WASM_LEB128_TRUNCATED");
     const b = bytes[pos++];
-    result |= (b & 0x7f) << shift;
-    if ((b & 0x80) === 0) break;
+    result += (b & 0x7f) * 2 ** shift;
+    if ((b & 0x80) === 0) {
+      if (result > 0xffffffff) throw new Error("WASM_LEB128_OVERFLOW");
+      return { value: result, nextOffset: pos };
+    }
     shift += 7;
   }
-  return { value: result >>> 0, nextOffset: pos };
+  throw new Error("WASM_LEB128_TOO_LONG");
 }
 
 function withLen(arr) {
@@ -367,6 +377,12 @@ function withLen(arr) {
 
 function makeSection(id, payloadArr) {
   return [id, ...withLen(payloadArr)];
+}
+
+function appendBytes(target, bytes) {
+  // Avoids spreading large arrays into a call (stack overflow on big payloads).
+  for (let i = 0; i < bytes.length; i++) target.push(bytes[i]);
+  return target;
 }
 
 async function deflateBytes(raw) {
@@ -380,56 +396,286 @@ async function deflateBytes(raw) {
   return { data: new Uint8Array(await new Response(cs.readable).arrayBuffer()), compressed: true };
 }
 
-async function inflateBytes(comp) {
+export const DEFAULT_MAX_INFLATED_BYTES = 64 * 1024 * 1024;
+
+// Inflates with a hard output ceiling: stops reading (and cancels the stream) as soon as it is exceeded.
+async function inflateBytes(comp, maxBytes = DEFAULT_MAX_INFLATED_BYTES) {
   const ds = new globalThis.DecompressionStream("deflate");
   const w = ds.writable.getWriter();
-  w.write(comp);
-  w.close();
-  return new Uint8Array(await new Response(ds.readable).arrayBuffer());
+  w.write(comp).catch(() => {});
+  w.close().catch(() => {});
+  const reader = ds.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    total += value.length;
+    if (total > maxBytes) {
+      await reader.cancel().catch(() => {});
+      throw new Error("INFLATED_PAYLOAD_TOO_LARGE");
+    }
+    chunks.push(value);
+  }
+  return concatByteList(chunks);
 }
 
-function parseWasmCustomSections(wasmBytes) {
-  const out = [];
+/**
+ * Walks the top-level sections of a WebAssembly binary without compiling or running it.
+ * Returns [{ id, start, payloadStart, end, name?, nameEnd? }] or throws on a malformed layout.
+ */
+function parseWasmSections(wasmBytes) {
   if (
+    !(wasmBytes instanceof Uint8Array) ||
     wasmBytes.length < 8 ||
     wasmBytes[0] !== 0x00 ||
     wasmBytes[1] !== 0x61 ||
     wasmBytes[2] !== 0x73 ||
-    wasmBytes[3] !== 0x6d
+    wasmBytes[3] !== 0x6d ||
+    wasmBytes[4] !== 0x01 ||
+    wasmBytes[5] !== 0x00 ||
+    wasmBytes[6] !== 0x00 ||
+    wasmBytes[7] !== 0x00
   ) {
-    return out;
+    throw new Error("NOT_A_WASM_1_MODULE");
   }
+  const out = [];
   let pos = 8;
   while (pos < wasmBytes.length) {
-    const secId = wasmBytes[pos++];
+    const start = pos;
+    const id = wasmBytes[pos++];
     const lenInfo = readUnsignedLeb128(wasmBytes, pos);
-    pos = lenInfo.nextOffset;
-    const end = pos + lenInfo.value;
-    if (end > wasmBytes.length) break;
-    if (secId === 0) {
-      const nameLenInfo = readUnsignedLeb128(wasmBytes, pos);
+    const payloadStart = lenInfo.nextOffset;
+    const end = payloadStart + lenInfo.value;
+    if (end > wasmBytes.length) throw new Error("WASM_SECTION_TRUNCATED");
+    const sec = { id, start, payloadStart, end };
+    if (id === 0) {
+      const nameLenInfo = readUnsignedLeb128(wasmBytes, payloadStart);
       const nameStart = nameLenInfo.nextOffset;
       const nameEnd = nameStart + nameLenInfo.value;
-      const name = textDecoder.decode(wasmBytes.subarray(nameStart, nameEnd));
-      const payload = wasmBytes.subarray(nameEnd, end);
-      out.push({ name, payload, dataOffset: nameEnd });
-    } else if (secId === 11) {
-      out.push({ id: 11, offset: pos, end });
+      if (nameEnd > end) throw new Error("WASM_CUSTOM_NAME_TRUNCATED");
+      sec.name = textDecoder.decode(wasmBytes.subarray(nameStart, nameEnd));
+      sec.nameEnd = nameEnd;
     }
+    out.push(sec);
     pos = end;
   }
   return out;
 }
 
 /**
- * Packs a files map into a signed self-extracting WebAssembly 1.0 binary:
- * - Linear Memory active Data segment holds zlib deflate (78 9c) bundle bytes
- * - Exports: memory, getPayloadPtr, getPayloadLen, getFileCount, getMagic
+ * Locates the bytes of the first active data segment by parsing the Data section:
+ * vector count, segment flags, the i32.const offset expression, then the byte-vector length.
+ */
+function locateFirstDataSegment(wasmBytes, sections) {
+  const dataSec = sections.find((s) => s.id === 11);
+  if (!dataSec) return null;
+  let pos = dataSec.payloadStart;
+  const count = readUnsignedLeb128(wasmBytes, pos);
+  if (count.value < 1) return null;
+  pos = count.nextOffset;
+  const flags = readUnsignedLeb128(wasmBytes, pos);
+  pos = flags.nextOffset;
+  if (flags.value !== 0) return null; // only "active, memory 0" segments are produced by this package
+  if (wasmBytes[pos++] !== 0x41) return null; // i32.const
+  // signed LEB128 offset
+  let offset = 0;
+  let shift = 0;
+  let b;
+  let n = 0;
+  do {
+    if (pos >= dataSec.end || n++ >= 5) throw new Error("WASM_DATA_OFFSET_MALFORMED");
+    b = wasmBytes[pos++];
+    offset |= (b & 0x7f) << shift;
+    shift += 7;
+  } while (b & 0x80);
+  if (shift < 32 && (b & 0x40)) offset |= -1 << shift;
+  if (wasmBytes[pos++] !== 0x0b) return null; // end of init expression
+  const len = readUnsignedLeb128(wasmBytes, pos);
+  const start = len.nextOffset;
+  const end = start + len.value;
+  if (end > dataSec.end) throw new Error("WASM_DATA_SEGMENT_TRUNCATED");
+  return { memoryOffset: offset, start, end };
+}
+
+// Binary file contents are carried as base64 inside the JSON bundle and listed in `binary`.
+function serializeBundle(filesMap) {
+  const files = {};
+  const binary = [];
+  for (const name of Object.keys(filesMap).sort()) {
+    const content = filesMap[name];
+    if (content instanceof Uint8Array) {
+      files[name] = bytesToBase64(content);
+      binary.push(name);
+    } else {
+      files[name] = String(content);
+    }
+  }
+  const bundle = { schema: "wasm-deflate-vault/1", files };
+  if (binary.length) bundle.binary = binary;
+  return bundle;
+}
+
+function deserializeBundleFiles(bundle) {
+  if (!bundle || typeof bundle !== "object" || !bundle.files || typeof bundle.files !== "object") {
+    throw new Error("BUNDLE_MALFORMED");
+  }
+  const files = {};
+  for (const name of Object.keys(bundle.files)) {
+    const v = bundle.files[name];
+    if (typeof v !== "string") throw new Error(`BUNDLE_FILE_NOT_STRING: '${name}'`);
+    files[name] = v;
+  }
+  for (const name of Array.isArray(bundle.binary) ? bundle.binary : []) {
+    if (!Object.prototype.hasOwnProperty.call(files, name)) throw new Error(`BUNDLE_BINARY_UNKNOWN: '${name}'`);
+    files[name] = base64ToBytes(files[name]);
+  }
+  return files;
+}
+
+// =========================================================================
+// Ed25519 key handling: raw 32-byte public keys as 64 hex characters.
+// =========================================================================
+
+const ED25519_SPKI_PREFIX = hexToBytes("302a300506032b6570032100");
+
+// The small-order Ed25519 points (and non-canonical encodings of 0 and 1), as in libsodium's blocklist,
+// compared with the sign bit cleared. With such a key, R = identity and S = 0 verify for ANY message
+// (WebCrypto does not refuse them), so a "signature" can be made without a private key.
+const SMALL_ORDER_KEYS = [
+  "0000000000000000000000000000000000000000000000000000000000000000",
+  "0100000000000000000000000000000000000000000000000000000000000000",
+  "26e8958fc2b227b045c3f489f2ef98f0d5dfac05d3c63339b13802886d53fc05",
+  "c7176a703d4dd84fba3c0b760d10670f2a2053fa2c39ccc64ec7fd7792ac037a",
+  "ecffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "edffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+  "eeffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff7f",
+];
+
+const HEX64 = /^[0-9a-f]{64}$/;
+
+/** True for anything that is not a usable Ed25519 public key: malformed, or one of the small-order points. */
+export function isSmallOrderKey(publicKeyHex) {
+  const hex = String(publicKeyHex ?? "").toLowerCase();
+  if (!HEX64.test(hex)) return true;
+  const b = hexToBytes(hex);
+  b[31] &= 0x7f;
+  const cleared = bytesToHex(b);
+  return SMALL_ORDER_KEYS.includes(cleared);
+}
+
+function spkiToRawHex(spkiBytes) {
+  if (spkiBytes.length !== 44) return null;
+  for (let i = 0; i < ED25519_SPKI_PREFIX.length; i++) if (spkiBytes[i] !== ED25519_SPKI_PREFIX[i]) return null;
+  return bytesToHex(spkiBytes.subarray(12));
+}
+
+/** Raw Ed25519 public key (64 hex chars) of a CryptoKey, for use as an expected key. */
+export async function publicKeyToHex(publicKey) {
+  return bytesToHex(new Uint8Array(await globalThis.crypto.subtle.exportKey("raw", publicKey)));
+}
+
+function trustedKeySet(expectedPublicKeys) {
+  if (expectedPublicKeys == null) return new Set();
+  const list = Array.isArray(expectedPublicKeys) ? expectedPublicKeys : [expectedPublicKeys];
+  return new Set(list.map((k) => String(k).toLowerCase()).filter((k) => HEX64.test(k) && !isSmallOrderKey(k)));
+}
+
+/**
+ * Checks an envelope's signature against caller-pinned keys only.
+ * Returns { keyTrusted, signatureOk, signerPublicKeyHex, error? }.
+ */
+async function verifyEnvelopeSignature(envelope, expectedPublicKeys) {
+  const out = { keyTrusted: false, signatureOk: false, signerPublicKeyHex: null };
+  if (!envelope || typeof envelope !== "object" || !envelope.manifest || typeof envelope.manifest !== "object") {
+    return { ...out, error: "ENVELOPE_MALFORMED" };
+  }
+  const signerHex = spkiToRawHex(base64ToBytes(String(envelope.publicKeySpkiB64 ?? "")));
+  out.signerPublicKeyHex = signerHex;
+  if (!signerHex) return { ...out, error: "SIGNER_KEY_MALFORMED" };
+  if (isSmallOrderKey(signerHex)) return { ...out, error: "WEAK_SIGNER_KEY" };
+  const trusted = trustedKeySet(expectedPublicKeys);
+  if (trusted.size === 0) return { ...out, error: "NO_EXPECTED_PUBLIC_KEYS" };
+  out.keyTrusted = trusted.has(signerHex);
+  if (!out.keyTrusted) return { ...out, error: "SIGNER_NOT_TRUSTED" };
+  const sig = base64ToBytes(String(envelope.signatureB64 ?? ""));
+  if (sig.length !== 64) return { ...out, error: "SIGNATURE_MALFORMED" };
+  const pub = await globalThis.crypto.subtle.importKey("raw", hexToBytes(signerHex), { name: "Ed25519" }, false, ["verify"]);
+  out.signatureOk = await globalThis.crypto.subtle.verify(
+    "Ed25519",
+    pub,
+    sig,
+    textEncoder.encode(JSON.stringify(envelope.manifest)),
+  );
+  if (!out.signatureOk) out.error = "SIGNATURE_INVALID";
+  return out;
+}
+
+// =========================================================================
+// 3b. VAULT MODULE LAYOUT (built by the packer, rebuilt by the verifier)
+// =========================================================================
+
+function buildVaultWasm(payloadBytes, fileCount, envelopeBytes) {
+  // Sections: Type(1), Function(3), Memory(5), Export(7), Code(10), Data(11), Custom(0)
+  const typeSec = makeSection(1, [0x01, 0x60, 0x00, 0x01, 0x7f]); // () -> i32
+  const funcSec = makeSection(3, [0x04, 0x00, 0x00, 0x00, 0x00]); // 4 funcs of type 0
+  const memPages = Math.max(1, Math.ceil((payloadBytes.length + 64) / 65536));
+  const memSec = makeSection(5, [0x01, 0x00, ...encodeUnsignedLeb128(memPages)]);
+
+  const exportItem = (name, kind, idx) => [...withLen(Array.from(textEncoder.encode(name))), kind, idx];
+  const exportSec = makeSection(7, [
+    0x05,
+    ...exportItem("memory", 0x02, 0),
+    ...exportItem("getPayloadPtr", 0x00, 0),
+    ...exportItem("getPayloadLen", 0x00, 1),
+    ...exportItem("getFileCount", 0x00, 2),
+    ...exportItem("getMagic", 0x00, 3),
+  ]);
+
+  const constFuncBody = (val) => withLen([0x00, 0x41, ...encodeSignedLeb128(val), 0x0b]);
+  const codeSec = makeSection(10, [
+    0x04,
+    ...constFuncBody(0),
+    ...constFuncBody(payloadBytes.length),
+    ...constFuncBody(fileCount),
+    ...constFuncBody(VAULT_MAGIC | 0),
+  ]);
+
+  // Active Data segment (memory 0, offset i32.const 0)
+  const dataPayload = [0x01, 0x00, 0x41, 0x00, 0x0b, ...encodeUnsignedLeb128(payloadBytes.length)];
+  appendBytes(dataPayload, payloadBytes);
+  const dataSec = [11, ...encodeUnsignedLeb128(dataPayload.length)];
+  appendBytes(dataSec, dataPayload);
+
+  const secNameBytes = Array.from(textEncoder.encode("wdv.manifest"));
+  const customPayload = withLen(secNameBytes);
+  appendBytes(customPayload, envelopeBytes);
+  const customSec = [0x00, ...encodeUnsignedLeb128(customPayload.length)];
+  appendBytes(customSec, customPayload);
+
+  const all = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  for (const sec of [typeSec, funcSec, memSec, exportSec, codeSec, dataSec, customSec]) appendBytes(all, sec);
+  return new Uint8Array(all);
+}
+
+function bytesEqual(a, b) {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+
+/**
+ * Packs a files map into a signed WebAssembly 1.0 binary:
+ * - Linear Memory active Data segment holds the zlib deflate (78 9c) bundle bytes
+ * - Exports: memory, getPayloadPtr, getPayloadLen, getFileCount, getMagic (constant-returning functions)
  * - Custom section "wdv.manifest" holds manifest + Ed25519 signature + SPKI key
+ * File contents may be strings or Uint8Array; binary contents are carried as base64 and come back as Uint8Array.
+ * Inflating is done in JavaScript; the module holds data only.
  */
 export async function packDeflateWasmContainer(filesMap, options = {}) {
+  const bundle = serializeBundle(filesMap);
   const merkleTree = await buildFileMerkleTree(filesMap);
-  const rawJson = textEncoder.encode(JSON.stringify({ schema: "wasm-deflate-vault/1", files: filesMap }));
+  const rawJson = textEncoder.encode(JSON.stringify(bundle));
   const { data: payloadBytes, compressed } = await deflateBytes(rawJson);
   const payloadSha256Hex = await sha256Hex(payloadBytes);
 
@@ -460,119 +706,86 @@ export async function packDeflateWasmContainer(filesMap, options = {}) {
     edFxTag: `ED-FX:${bytesToHex(sig.slice(0, 8)).toUpperCase()}`,
   };
 
-  // Build WASM sections: Type(1), Function(3), Memory(5), Export(7), Code(10), Data(11), Custom(0)
-  const typeSec = makeSection(1, [0x01, 0x60, 0x00, 0x01, 0x7f]); // () -> i32
-  const funcSec = makeSection(3, [0x04, 0x00, 0x00, 0x00, 0x00]); // 4 funcs of type 0
-  const memPages = Math.max(1, Math.ceil((payloadBytes.length + 64) / 65536));
-  const memSec = makeSection(5, [0x01, 0x00, ...encodeUnsignedLeb128(memPages)]);
-
-  const exportItem = (name, kind, idx) => [...withLen(Array.from(textEncoder.encode(name))), kind, idx];
-  const exportSec = makeSection(7, [
-    0x05,
-    ...exportItem("memory", 0x02, 0),
-    ...exportItem("getPayloadPtr", 0x00, 0),
-    ...exportItem("getPayloadLen", 0x00, 1),
-    ...exportItem("getFileCount", 0x00, 2),
-    ...exportItem("getMagic", 0x00, 3),
-  ]);
-
-  const constFuncBody = (val) => withLen([0x00, 0x41, ...encodeSignedLeb128(val), 0x0b]);
-  const codeSec = makeSection(10, [
-    0x04,
-    ...constFuncBody(0),
-    ...constFuncBody(payloadBytes.length),
-    ...constFuncBody(merkleTree.leafCount),
-    ...constFuncBody(VAULT_MAGIC | 0),
-  ]);
-
-  // Active Data segment (memory 0, offset i32.const 0)
-  const dataSec = makeSection(11, [
-    0x01,
-    0x00,
-    0x41, 0x00, 0x0b,
-    ...encodeUnsignedLeb128(payloadBytes.length),
-    ...Array.from(payloadBytes),
-  ]);
-
-  const secNameBytes = Array.from(textEncoder.encode("wdv.manifest"));
-  const envBytes = Array.from(textEncoder.encode(JSON.stringify(envelope)));
-  const customSec = makeSection(0, [...withLen(secNameBytes), ...envBytes]);
-
-  const wasmBytes = new Uint8Array([
-    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
-    ...typeSec,
-    ...funcSec,
-    ...memSec,
-    ...exportSec,
-    ...codeSec,
-    ...dataSec,
-    ...customSec,
-  ]);
+  const wasmBytes = buildVaultWasm(payloadBytes, merkleTree.leafCount, textEncoder.encode(JSON.stringify(envelope)));
 
   return {
     wasmBytes,
     wasmByteLength: wasmBytes.length,
     manifest,
     envelope,
+    publicKeyHex: spkiToRawHex(spki),
     merkleTree,
   };
 }
 
-export async function unpackAndVerifyWasmContainer(wasmBytes) {
-  const checks = { magicOk: false, sha256Ok: false, signatureOk: false, merkleOk: false };
+/**
+ * Verifies a vault WITHOUT compiling or running it. The module is parsed as bytes and must be exactly the
+ * layout this package produces (rebuilt from its own data segment and manifest); anything else (a start
+ * function, extra code, imports) is refused before any further step.
+ *
+ * Trust: the signature is accepted only from a key the caller pins in `options.expectedPublicKeys`
+ * (raw Ed25519 public keys, 64 hex chars; one or an array). The key embedded in the vault is never trusted
+ * on its own, and small-order keys are refused. Without pinned keys the result is ok: false
+ * (error NO_EXPECTED_PUBLIC_KEYS) and no files are returned.
+ *
+ * options.maxInflatedBytes caps the inflated bundle (default 64 MiB).
+ */
+export async function unpackAndVerifyWasmContainer(wasmBytes, options = {}) {
+  const checks = { magicOk: false, sha256Ok: false, keyTrusted: false, signatureOk: false, merkleOk: false };
   try {
-    const sections = parseWasmCustomSections(wasmBytes);
-    const manifestSec = sections.find((s) => s.name === "wdv.manifest");
+    const sections = parseWasmSections(wasmBytes);
+    const manifestSec = sections.find((s) => s.id === 0 && s.name === "wdv.manifest");
     if (!manifestSec) return { ok: false, checks, error: "MISSING_WDV_MANIFEST" };
+    const envelopeBytes = wasmBytes.subarray(manifestSec.nameEnd, manifestSec.end);
+    const envelope = JSON.parse(textDecoder.decode(envelopeBytes));
+    const manifest = envelope && envelope.manifest;
+    if (!manifest || typeof manifest !== "object") return { ok: false, checks, error: "ENVELOPE_MALFORMED" };
 
-    const envelope = JSON.parse(textDecoder.decode(manifestSec.payload));
-    const { manifest, signatureB64, publicKeySpkiB64 } = envelope;
-
-    const { instance } = await WebAssembly.instantiate(wasmBytes, {});
-    const { exports } = instance;
-    checks.magicOk = (exports.getMagic() >>> 0) === VAULT_MAGIC;
-    if (!checks.magicOk) return { ok: false, checks, error: "VAULT_MAGIC_MISMATCH" };
-
-    const ptr = exports.getPayloadPtr() >>> 0;
-    const len = exports.getPayloadLen() >>> 0;
-    const memView = new Uint8Array(exports.memory.buffer);
-    if (ptr + len > memView.length || len !== manifest.payloadLen) {
+    // Structure: rebuild the only module layout this package writes and require byte equality.
+    const seg = locateFirstDataSegment(wasmBytes, sections);
+    if (!seg) return { ok: false, checks, error: "MISSING_DATA_SEGMENT" };
+    const payloadBytes = wasmBytes.slice(seg.start, seg.end);
+    const fileCount = Number(manifest.fileCount);
+    if (!Number.isInteger(fileCount) || fileCount < 1 || fileCount > 0x7fffffff) {
+      return { ok: false, checks, error: "MANIFEST_FILECOUNT_INVALID" };
+    }
+    const canonical = buildVaultWasm(payloadBytes, fileCount, envelopeBytes);
+    checks.magicOk = bytesEqual(canonical, wasmBytes);
+    if (!checks.magicOk) return { ok: false, checks, error: "NON_CANONICAL_VAULT_MODULE" };
+    if (payloadBytes.length !== manifest.payloadLen) {
       return { ok: false, checks, error: "PAYLOAD_BOUNDS_MISMATCH" };
     }
-    const payloadBytes = memView.slice(ptr, ptr + len);
 
-    const actualSha = await sha256Hex(payloadBytes);
-    checks.sha256Ok = actualSha === manifest.payloadSha256Hex;
+    checks.sha256Ok = (await sha256Hex(payloadBytes)) === manifest.payloadSha256Hex;
 
-    const pub = await globalThis.crypto.subtle.importKey(
-      "spki",
-      base64ToBytes(publicKeySpkiB64),
-      { name: "Ed25519" },
-      false,
-      ["verify"],
-    );
-    checks.signatureOk = await globalThis.crypto.subtle.verify(
-      "Ed25519",
-      pub,
-      base64ToBytes(signatureB64),
-      textEncoder.encode(JSON.stringify(manifest)),
-    );
-
-    if (!checks.sha256Ok || !checks.signatureOk) {
-      return { ok: false, checks, manifest, error: "INTEGRITY_OR_SIGNATURE_FAILED" };
+    const sigResult = await verifyEnvelopeSignature(envelope, options.expectedPublicKeys);
+    checks.keyTrusted = sigResult.keyTrusted;
+    checks.signatureOk = sigResult.signatureOk;
+    if (!checks.sha256Ok || !checks.keyTrusted || !checks.signatureOk) {
+      return {
+        ok: false,
+        checks,
+        manifest,
+        signerPublicKeyHex: sigResult.signerPublicKeyHex,
+        error: !checks.sha256Ok ? "INTEGRITY_FAILED" : sigResult.error || "SIGNATURE_FAILED",
+      };
     }
 
-    const plainBytes = manifest.compressed ? await inflateBytes(payloadBytes) : payloadBytes;
+    const maxInflated = options.maxInflatedBytes ?? DEFAULT_MAX_INFLATED_BYTES;
+    const plainBytes = manifest.compressed ? await inflateBytes(payloadBytes, maxInflated) : payloadBytes;
+    if (plainBytes.length !== manifest.rawBytes) return { ok: false, checks, manifest, error: "RAW_LENGTH_MISMATCH" };
     const parsedBundle = JSON.parse(textDecoder.decode(plainBytes));
-    const recomputedTree = await buildFileMerkleTree(parsedBundle.files);
-    checks.merkleOk = recomputedTree.rootHex === manifest.merkleRootHex;
+    const files = deserializeBundleFiles(parsedBundle);
+    const recomputedTree = await buildFileMerkleTree(files);
+    checks.merkleOk = recomputedTree.rootHex === manifest.merkleRootHex && recomputedTree.leafCount === fileCount;
 
     return {
-      ok: checks.magicOk && checks.sha256Ok && checks.signatureOk && checks.merkleOk,
+      ok: checks.magicOk && checks.sha256Ok && checks.keyTrusted && checks.signatureOk && checks.merkleOk,
       checks,
       manifest,
+      signerPublicKeyHex: sigResult.signerPublicKeyHex,
       edFxTag: envelope.edFxTag,
-      files: parsedBundle.files,
+      files,
       merkleTree: recomputedTree,
     };
   } catch (err) {
@@ -580,10 +793,14 @@ export async function unpackAndVerifyWasmContainer(wasmBytes) {
   }
 }
 
+/** Byte offset (in the .wasm file) where the first data segment's payload starts, or -1. */
 export function findWasmDataSegmentByteOffset(wasmBytes) {
-  const sections = parseWasmCustomSections(wasmBytes);
-  const dataSec = sections.find((s) => s.id === 11);
-  return dataSec ? dataSec.offset + 8 : -1;
+  try {
+    const seg = locateFirstDataSegment(wasmBytes, parseWasmSections(wasmBytes));
+    return seg ? seg.start : -1;
+  } catch {
+    return -1;
+  }
 }
 
 // =========================================================================
@@ -604,34 +821,37 @@ export function encodeBridgeCarrier(envelope, carrierGlyph = "📦") {
   };
 }
 
-export async function decodeBridgeCarrier(carrierText) {
+/**
+ * Decodes the longest run of consecutive variation selectors in the text (so selectors elsewhere, e.g. in an
+ * emoji, are ignored) and verifies the envelope's signature against caller-pinned keys only
+ * (`options.expectedPublicKeys`, raw Ed25519 hex). Without pinned keys the result is ok: false.
+ */
+export async function decodeBridgeCarrier(carrierText, options = {}) {
   try {
-    const bytes = [];
+    let best = [];
+    let run = [];
     for (const ch of String(carrierText ?? "")) {
       const cp = ch.codePointAt(0);
-      if (cp >= 0xfe00 && cp <= 0xfe0f) bytes.push(cp - 0xfe00);
-      else if (cp >= 0xe0100 && cp <= 0xe01ef) bytes.push(cp - 0xe0100 + 16);
+      if (cp >= 0xfe00 && cp <= 0xfe0f) run.push(cp - 0xfe00);
+      else if (cp >= 0xe0100 && cp <= 0xe01ef) run.push(cp - 0xe0100 + 16);
+      else {
+        if (run.length > best.length) best = run;
+        run = [];
+      }
     }
-    if (bytes.length === 0) return { ok: false, error: "NO_BRIDGE_PAYLOAD" };
-    const envelope = JSON.parse(textDecoder.decode(new Uint8Array(bytes)));
-    const pub = await globalThis.crypto.subtle.importKey(
-      "spki",
-      base64ToBytes(envelope.publicKeySpkiB64),
-      { name: "Ed25519" },
-      false,
-      ["verify"],
-    );
-    const sigValid = await globalThis.crypto.subtle.verify(
-      "Ed25519",
-      pub,
-      base64ToBytes(envelope.signatureB64),
-      textEncoder.encode(JSON.stringify(envelope.manifest)),
-    );
+    if (run.length > best.length) best = run;
+    if (best.length === 0) return { ok: false, error: "NO_BRIDGE_PAYLOAD" };
+    const envelope = JSON.parse(textDecoder.decode(new Uint8Array(best)));
+    const r = await verifyEnvelopeSignature(envelope, options.expectedPublicKeys);
+    const ok = r.keyTrusted && r.signatureOk;
     return {
-      ok: sigValid,
-      signatureValid: sigValid,
+      ok,
+      signatureValid: r.signatureOk,
+      keyTrusted: r.keyTrusted,
+      signerPublicKeyHex: r.signerPublicKeyHex,
       manifest: envelope.manifest,
       edFxTag: envelope.edFxTag,
+      ...(ok ? {} : { error: r.error }),
     };
   } catch (err) {
     return { ok: false, error: err.message };
