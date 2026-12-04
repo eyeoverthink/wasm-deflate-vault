@@ -26,11 +26,13 @@ const SAMPLE_FILES = {
   "MerkleBridge.java": "public class MerkleBridge { public static String tag() { return \"WDV1\"; } }",
 };
 
-test("Package parity: src/wasm-deflate-vault.js and docs/wasm-deflate-vault.js are byte-identical", () => {
+test("Package parity: src/wasm-deflate-vault.js and docs/wasm-deflate-vault.js are byte-identical", (t) => {
   assert.equal(VERSION, "1.0.0");
   assert.equal(VAULT_MAGIC, 0x57445631);
+  const docsPath = path.join(__dirname, "../docs/wasm-deflate-vault.js");
+  if (!fs.existsSync(docsPath)) { t.skip("docs/ not included in published npm tarball"); return; }
   const a = fs.readFileSync(path.join(__dirname, "../src/wasm-deflate-vault.js"), "utf8");
-  const b = fs.readFileSync(path.join(__dirname, "../docs/wasm-deflate-vault.js"), "utf8");
+  const b = fs.readFileSync(docsPath, "utf8");
   assert.equal(a, b);
 });
 
