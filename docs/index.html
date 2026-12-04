@@ -1,0 +1,225 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>WASM Deflate Vault v1.0.0 — Self-Extracting .wasm, PKZIP &amp; Merkle Bridge</title>
+  <link rel="icon" type="image/svg+xml" href="./icon.svg" />
+  <style>
+    :root {
+      --bg: #060b14;
+      --panel: #0d1626;
+      --alt: #08101c;
+      --border: #1e2d44;
+      --text: #e2e8f0;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --red: #ef4444;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; padding: 14px; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.45; }
+    .shell { max-width: 1320px; margin: 0 auto; display: grid; gap: 12px; }
+    .card { background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 14px; }
+    header { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: 10px; }
+    h1 { margin: 0; font-size: 1.15rem; color: var(--accent); }
+    .sub { color: var(--muted); font-size: 0.8rem; }
+    .pill { padding: 4px 10px; border-radius: 999px; font-family: var(--mono); font-size: 0.78rem; border: 1px solid var(--border); background: var(--alt); }
+    .pill.ok { border-color: rgba(34,197,94,0.5); color: #86efac; background: rgba(34,197,94,0.14); }
+    .pill.bad { border-color: rgba(239,68,68,0.55); color: #fca5a5; background: rgba(239,68,68,0.16); }
+    .controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+    button, textarea {
+      background: var(--alt); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 7px 10px; font-size: 0.82rem;
+    }
+    button { cursor: pointer; font-weight: 600; }
+    button:hover { border-color: var(--accent); }
+    button.good { background: #15803d; border-color: #16a34a; color: #fff; }
+    button.primary { background: #0369a1; border-color: #0284c7; color: #fff; }
+    button.danger { background: #991b1b; border-color: #dc2626; color: #fff; }
+    .file-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+    @media (max-width: 960px) { .file-grid { grid-template-columns: 1fr; } }
+    textarea { width: 100%; min-height: 96px; font-family: var(--mono); resize: vertical; }
+    pre {
+      margin: 0; background: #040811; border: 1px solid var(--border); border-radius: 8px;
+      padding: 10px; font-family: var(--mono); font-size: 0.76rem; overflow: auto; max-height: 290px;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    footer { text-align: center; color: var(--muted); font-size: 0.76rem; }
+  </style>
+</head>
+<body>
+  <div class="shell">
+    <header class="card">
+      <div>
+        <h1>WASM Deflate Vault v1.0.0 — Self-Extracting .wasm, PKZIP &amp; Merkle Bridge</h1>
+        <div class="sub">Deflate (78 9c) inside Native WebAssembly.instantiate() · CRC-32 PKZIP (0x04034b50) · RFC 6962 File Proofs · Ed25519 Variation-Selector Bridge</div>
+      </div>
+      <span id="vaultBadge" class="pill ok">VAULT VERIFIED</span>
+    </header>
+
+    <section class="card">
+      <div class="file-grid">
+        <div>
+          <div style="font-family: var(--mono); font-size: 0.78rem; margin-bottom: 4px; color: var(--accent);">Main.java</div>
+          <textarea id="fileMain">public class Main {
+  public static void main(String[] args) {
+    System.out.println("WASM Deflate Vault 42");
+  }
+}</textarea>
+        </div>
+        <div>
+          <div style="font-family: var(--mono); font-size: 0.78rem; margin-bottom: 4px; color: var(--accent);">LinkedList.java</div>
+          <textarea id="fileList">public class LinkedList {
+  int head = 0;
+  int size() { return 1; }
+}</textarea>
+        </div>
+        <div>
+          <div style="font-family: var(--mono); font-size: 0.78rem; margin-bottom: 4px; color: var(--accent);">MerkleBridge.java</div>
+          <textarea id="fileBridge">public class MerkleBridge {
+  static final String MAGIC = "WDV1";
+}</textarea>
+        </div>
+      </div>
+
+      <div class="controls" style="margin-top: 10px;">
+        <button id="btnPackUnpack" class="good">Pack &amp; Unpack (.wasm WebAssembly.instantiate)</button>
+        <button id="btnTamperWasm" class="danger">Tamper 1 Byte in .wasm Data (BLOCK)</button>
+        <button id="btnMerkleProof" class="primary">Verify LinkedList.java Merkle Proof</button>
+        <button id="btnBuildZip">Build &amp; Inspect .zip (0x04034b50)</button>
+        <button id="btnBridgeCarrier">Bridge Emoji Carrier Roundtrip</button>
+        <button id="btnDownloadWasm">Download .wasm</button>
+        <button id="btnDownloadZip">Download .zip</button>
+      </div>
+    </section>
+
+    <section class="card">
+      <pre id="vaultOutput"></pre>
+    </section>
+
+    <footer>
+      eyeoverthink/wasm-deflate-vault v1.0.0 · Apache-2.0 · Zero dependencies · Zero external network calls
+    </footer>
+  </div>
+
+  <script type="module">
+    import {
+      buildZipArchive,
+      inspectZipArchive,
+      getFileMerkleProof,
+      verifyFileMerkleProof,
+      packDeflateWasmContainer,
+      unpackAndVerifyWasmContainer,
+      findWasmDataSegmentByteOffset,
+      encodeBridgeCarrier,
+      decodeBridgeCarrier,
+    } from "./wasm-deflate-vault.js";
+
+    const badge = document.getElementById("vaultBadge");
+    let activePacked = null;
+    let activeZip = null;
+
+    function readFiles() {
+      return {
+        "Main.java": document.getElementById("fileMain").value,
+        "LinkedList.java": document.getElementById("fileList").value,
+        "MerkleBridge.java": document.getElementById("fileBridge").value,
+      };
+    }
+
+    function setOutput(ok, obj) {
+      badge.className = `pill ${ok ? "ok" : "bad"}`;
+      badge.textContent = ok ? "VAULT VERIFIED" : "TAMPER BLOCKED";
+      document.getElementById("vaultOutput").textContent = JSON.stringify(obj, null, 2);
+    }
+
+    async function packAndUnpackUI() {
+      const files = readFiles();
+      activePacked = await packDeflateWasmContainer(files);
+      const unpacked = await unpackAndVerifyWasmContainer(activePacked.wasmBytes);
+      setOutput(unpacked.ok, {
+        status: unpacked.ok ? "WASM_VAULT_VERIFIED" : "WASM_VAULT_BLOCKED",
+        wasmByteLength: activePacked.wasmByteLength,
+        manifest: activePacked.manifest,
+        edFxTag: unpacked.edFxTag,
+        checks: unpacked.checks,
+        recoveredFiles: Object.keys(unpacked.files || {}),
+      });
+    }
+
+    async function tamperWasmUI() {
+      if (!activePacked) await packAndUnpackUI();
+      const off = findWasmDataSegmentByteOffset(activePacked.wasmBytes);
+      const mutated = new Uint8Array(activePacked.wasmBytes);
+      mutated[off + 5] ^= 0xff;
+      const res = await unpackAndVerifyWasmContainer(mutated);
+      setOutput(res.ok, {
+        status: res.ok ? "VALID" : "TAMPER_BLOCKED",
+        mutatedByteOffset: off + 5,
+        checks: res.checks,
+        error: res.error,
+      });
+    }
+
+    async function merkleProofUI() {
+      if (!activePacked) await packAndUnpackUI();
+      const files = readFiles();
+      const proof = getFileMerkleProof(activePacked.merkleTree, "LinkedList.java");
+      const verified = await verifyFileMerkleProof({
+        filename: "LinkedList.java",
+        content: files["LinkedList.java"],
+        ...proof,
+      });
+      setOutput(verified.ok, {
+        mode: "RFC6962_FILE_MERKLE_PROOF",
+        filename: proof.filename,
+        proofSteps: proof.proof.length,
+        verified,
+      });
+    }
+
+    function buildZipUI() {
+      activeZip = buildZipArchive(readFiles());
+      const inspected = inspectZipArchive(activeZip);
+      setOutput(inspected.ok, { mode: "PKZIP_INSPECT", ...inspected });
+    }
+
+    async function bridgeCarrierUI() {
+      if (!activePacked) await packAndUnpackUI();
+      const bridged = encodeBridgeCarrier(activePacked.envelope, "📦");
+      const decoded = await decodeBridgeCarrier(bridged.carrier);
+      setOutput(decoded.ok, {
+        mode: "VARIATION_SELECTOR_BRIDGE",
+        encodedBytes: bridged.encodedBytes,
+        decoded,
+      });
+    }
+
+    document.getElementById("btnPackUnpack").addEventListener("click", packAndUnpackUI);
+    document.getElementById("btnTamperWasm").addEventListener("click", tamperWasmUI);
+    document.getElementById("btnMerkleProof").addEventListener("click", merkleProofUI);
+    document.getElementById("btnBuildZip").addEventListener("click", buildZipUI);
+    document.getElementById("btnBridgeCarrier").addEventListener("click", bridgeCarrierUI);
+
+    document.getElementById("btnDownloadWasm").addEventListener("click", async () => {
+      if (!activePacked) await packAndUnpackUI();
+      const url = URL.createObjectURL(new Blob([activePacked.wasmBytes], { type: "application/wasm" }));
+      const a = document.createElement("a");
+      a.href = url; a.download = "wasm-deflate-vault.wasm"; a.click();
+      URL.revokeObjectURL(url);
+    });
+    document.getElementById("btnDownloadZip").addEventListener("click", () => {
+      if (!activeZip) buildZipUI();
+      const url = URL.createObjectURL(new Blob([activeZip], { type: "application/zip" }));
+      const a = document.createElement("a");
+      a.href = url; a.download = "wasm-deflate-vault.zip"; a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    await packAndUnpackUI();
+  </script>
+</body>
+</html>

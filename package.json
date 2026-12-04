@@ -1,0 +1,19 @@
+{
+  "name": "wasm-deflate-vault",
+  "version": "1.0.0",
+  "type": "module",
+  "description": "Zero-dependency Self-Extracting Deflate-in-WASM container, IEEE 802.3 CRC-32 PKZIP builder/inspector, RFC 6962 per-file Merkle inclusion prover, WebCrypto Ed25519 signing, and Unicode Variation-Selector bridge.",
+  "license": "Apache-2.0",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/eyeoverthink/wasm-deflate-vault.git"
+  },
+  "homepage": "https://eyeoverthink.github.io/wasm-deflate-vault/",
+  "main": "src/wasm-deflate-vault.js",
+  "scripts": {
+    "test": "node --test test/vault.test.js"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
