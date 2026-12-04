@@ -17,6 +17,7 @@ Zero-dependency, **100% offline** unification of `java__java-rosetta-stone-perfe
 ## Quick Start
 
 ```bash
+npm install @eyeoverthink/wasm-deflate-vault
 npm test
 ```
 
