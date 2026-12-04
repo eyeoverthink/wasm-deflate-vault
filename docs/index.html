@@ -139,7 +139,7 @@
     async function packAndUnpackUI() {
       const files = readFiles();
       activePacked = await packDeflateWasmContainer(files);
-      const unpacked = await unpackAndVerifyWasmContainer(activePacked.wasmBytes);
+      const unpacked = await unpackAndVerifyWasmContainer(activePacked.wasmBytes, { expectedPublicKeys: activePacked.publicKeyHex });
       setOutput(unpacked.ok, {
         status: unpacked.ok ? "WASM_VAULT_VERIFIED" : "WASM_VAULT_BLOCKED",
         wasmByteLength: activePacked.wasmByteLength,
@@ -155,7 +155,7 @@
       const off = findWasmDataSegmentByteOffset(activePacked.wasmBytes);
       const mutated = new Uint8Array(activePacked.wasmBytes);
       mutated[off + 5] ^= 0xff;
-      const res = await unpackAndVerifyWasmContainer(mutated);
+      const res = await unpackAndVerifyWasmContainer(mutated, { expectedPublicKeys: activePacked.publicKeyHex });
       setOutput(res.ok, {
         status: res.ok ? "VALID" : "TAMPER_BLOCKED",
         mutatedByteOffset: off + 5,
@@ -190,7 +190,7 @@
     async function bridgeCarrierUI() {
       if (!activePacked) await packAndUnpackUI();
       const bridged = encodeBridgeCarrier(activePacked.envelope, "📦");
-      const decoded = await decodeBridgeCarrier(bridged.carrier);
+      const decoded = await decodeBridgeCarrier(bridged.carrier, { expectedPublicKeys: activePacked.publicKeyHex });
       setOutput(decoded.ok, {
         mode: "VARIATION_SELECTOR_BRIDGE",
         encodedBytes: bridged.encodedBytes,
